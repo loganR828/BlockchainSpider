@@ -1,4 +1,6 @@
-import logging
+import csv
+import json
+import os
 import re
 from urllib.parse import urlsplit, urljoin, urlencode
 
@@ -9,8 +11,8 @@ from selenium.webdriver.support.wait import WebDriverWait
 from ..items import LabelItem
 
 
-class LabelsSpider(scrapy.Spider):
-    name = 'labels'
+class LabelsEtherscanSpider(scrapy.Spider):
+    name = 'labels.etherscan'
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -20,7 +22,22 @@ class LabelsSpider(scrapy.Spider):
         self.url_label_cloud = 'https://cn.etherscan.com/labelcloud'
         self.page_size = 1000
 
+        self.out_filename = kwargs.get('out', self.name)
+
     def start_requests(self):
+        # input filename and filter the url crawled
+        if os.path.exists(self.out_filename):
+            df = self.crawler.engine.slot.scheduler.df
+            with open(self.out_filename, 'r') as f:
+                while True:
+                    line = f.readline()
+                    if line == '':
+                        break
+                    item = json.loads(line)
+                    url = item['info'].get('url', '')
+                    df.request_seen(scrapy.Request(url=url))
+
+        # open selenium to login in
         driver = webdriver.Chrome(options=self.driver_options)
         driver.get('https://cn.etherscan.com/login')
         WebDriverWait(
@@ -30,12 +47,15 @@ class LabelsSpider(scrapy.Spider):
         raw_cookies = driver.get_cookies()
         driver.quit()
 
+        # get cookies
         print(raw_cookies)
         session_cookie = dict()
         for c in raw_cookies:
             if c.get('name') == 'ASP.NET_SessionId':
                 session_cookie['ASP.NET_SessionId'] = c['value']
                 break
+
+        # generate request for label cloud
         yield scrapy.Request(
             url=self.url_label_cloud,
             method='GET',
