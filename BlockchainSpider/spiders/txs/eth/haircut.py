@@ -2,9 +2,6 @@ import csv
 import json
 import logging
 import time
-import urllib.parse
-
-import scrapy
 
 from BlockchainSpider.items import TxItem
 from BlockchainSpider.spiders.txs.eth._meta import TxsETHSpider
@@ -20,7 +17,6 @@ class TxsETHHaircutSpider(TxsETHSpider):
 
         # task map
         self.task_map = dict()
-        self.strategy = Haircut
         self.min_weight = float(kwargs.get('min_weight', 1e-3))
 
     def start_requests(self):
@@ -31,37 +27,43 @@ class TxsETHHaircutSpider(TxsETHSpider):
                 for row in csv.reader(f):
                     source_nodes.add(row[0])
                     self.task_map[row[0]] = SyncTask(
-                        strategy_cls=self.strategy,
+                        strategy=Haircut(source=row[0], min_weight=self.min_weight),
                         source=row[0],
-                        min_weight=self.min_weight,
                     )
         elif self.source is not None:
             source_nodes.add(self.source)
             self.task_map[self.source] = SyncTask(
-                strategy_cls=self.strategy,
+                strategy=Haircut(source=self.source, min_weight=self.min_weight),
                 source=self.source,
-                min_weight=self.min_weight,
             )
 
         # generate requests
         for node in source_nodes:
             for txs_type in self.txs_types:
                 now = time.time()
-
+                self.task_map[node].wait(now)
                 yield self.txs_req_getter[txs_type](
                     address=node,
                     **{
                         'source': node,
                         'weight': 1.0,
-                        'wait_key': time.time()
+                        'wait_key': now
                     }
                 )
 
-    def _parse_txs(self, response, **kwargs):
-        # parse data from response
+    def _load_txs_from_response(self, response):
         data = json.loads(response.text)
-        if data['status'] == 0:
-            logging.warning("On parse: Get error status from:%s" % response.url)
+        return data.get('result') if isinstance(data.get('result'), list) else None
+
+    def _gen_tx_items(self, txs, **kwargs):
+        for tx in txs:
+            yield TxItem(source=kwargs, tx=tx)
+
+    def parse_external_txs(self, response, **kwargs):
+        # parse data from response
+        txs = self._load_txs_from_response(response)
+        if txs is None:
+            logging.warning("On parse: Get error status from: %s" % response.url)
             return
         logging.info(
             'On parse: Extend {} from seed of {}, weight {}'.format(
@@ -69,53 +71,98 @@ class TxsETHHaircutSpider(TxsETHSpider):
             )
         )
 
-        if isinstance(data['result'], list):
-            # save tx
-            for row in data['result']:
-                yield TxItem(source=kwargs['source'], tx=row)
+        # save tx
+        yield from self._gen_tx_items(txs, **kwargs)
 
-            # push data to task
-            self.task_map[kwargs['source']].push(
-                node=kwargs['address'],
-                edges=data['result'],
+        # push data to task
+        self.task_map[kwargs['source']].push(
+            node=kwargs['address'],
+            edges=txs,
+            wait_key=kwargs['wait_key']
+        )
+
+        # next address request
+        if len(txs) < 10000:
+            task = self.task_map[kwargs['source']]
+            item = task.pop()
+            if item is None:
+                return
+            for txs_type in self.txs_types:
+                now = time.time()
+                self.task_map[kwargs['source']].wait(now)
+                yield self.txs_req_getter[txs_type](
+                    address=item['node'],
+                    **{
+                        'source': kwargs['source'],
+                        'weight': item['weight'],
+                        'wait_key': now
+                    }
+                )
+        # next page request
+        else:
+            now = time.time()
+            self.task_map[kwargs['source']].wait(now)
+            yield self.get_external_txs_request(
+                address=kwargs['address'],
+                **{
+                    'source': kwargs['source'],
+                    'startblock': self.get_max_blk(txs),
+                    'weight': kwargs['weight'],
+                    'wait_key': now
+                }
             )
 
-            # next address request
-            if data['result'] is None or len(data['result']) < 10000:
-                task = self.task_map[kwargs['source']]
-                for item in task.pop():
-                    yield from self.gen_txs_requests(
-                        source=kwargs['source'],
-                        address=item['node'],
-                        weight=item['weight']
-                    )
-            # next page request
-            else:
-                _url = response.url
-                _url = urllib.parse.urlparse(_url)
-                query_args = {k: v[0] if len(v) > 0 else None for k, v in urllib.parse.parse_qs(_url.query).items()}
-                query_args['startblock'] = self.get_max_blk(data['result'])
-                _url = '?'.join([
-                    '%s://%s%s' % (_url.scheme, _url.netloc, _url.path),
-                    urllib.parse.urlencode(query_args)
-                ])
-                yield scrapy.Request(
-                    url=_url,
-                    method='GET',
-                    dont_filter=True,
-                    cb_kwargs={
-                        'source': kwargs['source'],
-                        'address': kwargs['address'],
-                        'weight': kwargs['weight'],
-                    },
-                    callback=self._parse_txs
-                )
-
-    def parse_external_txs(self, response, **kwargs):
-        yield from self._parse_txs(response, **kwargs)
-
     def parse_internal_txs(self, response, **kwargs):
-        yield from self._parse_txs(response, **kwargs)
+        # parse data from response
+        txs = self._load_txs_from_response(response)
+        if txs is None:
+            logging.warning("On parse: Get error status from: %s" % response.url)
+            return
+        logging.info(
+            'On parse: Extend {} from seed of {}, weight {}'.format(
+                kwargs['address'], kwargs['source'], kwargs['weight']
+            )
+        )
+
+        # save tx
+        yield from self._gen_tx_items(txs, **kwargs)
+
+        # push data to task
+        self.task_map[kwargs['source']].push(
+            node=kwargs['address'],
+            edges=txs,
+            wait_key=kwargs['wait_key']
+        )
+
+        # next address request
+        if len(txs) < 10000:
+            task = self.task_map[kwargs['source']]
+            item = task.pop()
+            if item is None:
+                return
+            for txs_type in self.txs_types:
+                now = time.time()
+                self.task_map[kwargs['source']].wait(now)
+                yield self.txs_req_getter[txs_type](
+                    address=item['node'],
+                    **{
+                        'source': kwargs['source'],
+                        'weight': item['weight'],
+                        'wait_key': now
+                    }
+                )
+        # next page request
+        else:
+            now = time.time()
+            self.task_map[kwargs['source']].wait(now)
+            yield self.get_internal_txs_request(
+                address=kwargs['address'],
+                **{
+                    'source': kwargs['source'],
+                    'weight': kwargs['weight'],
+                    'wait_key': now
+                }
+            )
 
     def parse_erc20_txs(self, response, **kwargs):
         # TODO
